@@ -194,3 +194,128 @@ pattern with backoff.
 
 Paths are relative to the JSON file. Secrets are read from environment
 variables, never from the file.
+
+## File server
+
+The SDK includes a file server for uploading and publishing files over the
+same encrypted connections. Uploads are private to their owner until they
+are published under a name; published files can then be downloaded.
+
+### How publishing works
+
+1. The client uploads to a private area, sending chunks at the upload's
+   confirmed offset.
+2. On completion the server verifies the upload, then asks to publish it
+   under a name.
+3. The server copies the file into `<upload directory>.published`, hashes it
+   once, and registers it for download.
+4. The private upload is discarded.
+
+Publishing never replaces an existing name. If registration fails, the
+published copy is removed and the private upload is kept, so the client can
+retry.
+
+### File names
+
+Names are 1 to 128 characters: ASCII letters, digits, `.`, `_` and `-`.
+A name cannot start with `.`, so it can never collide with the server's
+own hidden files (`.<name>.meta` records and `.publish-*.part` staging
+files).
+
+### Restart persistence
+
+Download registrations live in memory. For every published file the server
+writes a record, `.<name>.meta`, next to it with the owner, upload ID, size
+and SHA-256. At startup the server reads these records and registers the
+files again without re-reading them, so restart time does not depend on how
+much data is stored. Older records without a size and hash are restored by
+hashing the file. Entries that cannot be restored are skipped with a
+warning. Deleting a published file also removes its record.
+
+Uploads still in progress are not recovered after a restart.
+
+### Durability
+
+Chunks are written without a flush per chunk. A confirmed offset means the
+data reached the operating system, not the disk. The file is flushed once,
+before whole-file verification, so a completed upload is the durability
+point.
+
+### Progress
+
+Uploads and downloads report progress as bytes done and total bytes.
+Clients verify the SHA-256 of every download.
+
+### Limits
+
+These are application policy set in `src/file_server.rs`, not protocol
+limits:
+
+| Limit | Default |
+|---|---|
+| Largest file | 50 GB |
+| Reserved bytes for uploads in progress | 100 GB |
+| Concurrent uploads | 64 |
+| Concurrent uploads per client | 4 |
+| Registered downloadable files | 4096 |
+| Total bytes of registered downloads | 100 GB |
+
+Registering a file fails with `download catalog file limit exceeded` or
+`download catalog byte limit exceeded` when a download limit is reached.
+
+### Client functions
+
+Every function takes a connector, a closure that returns a newly connected,
+authenticated `ReadyClient`. Upload and publish are separate steps.
+
+| Function | Purpose |
+|---|---|
+| `upload_file(connect, path, options)` | Upload and verify a local file. Returns a `FileUpload`. Does not publish. |
+| `upload_file_with_progress(connect, path, options, progress)` | Same, with `progress(confirmed, total)`. |
+| `publish_file(connect, &upload, name, budget)` | Publish a completed upload under a name. Returns the 16-byte file ID. |
+| `download_file(connect, file_id, &mut file, max_file_size, budget)` | Download by file ID and verify size and SHA-256. |
+| `download_file_with_progress(..., progress)` | Same, with `progress(done, total)` per chunk. |
+| `download_file_parallel(connect, file_id, &file, max_file_size, budget, streams, progress)` | Download over 1 to 16 connections. The connector must be `Fn` and `Sync`. |
+
+Downloads use the 16-byte file ID returned by `publish_file`, not the name.
+
+Upload progress is called with `0` before the first chunk and then after
+each chunk the server has acknowledged, so `confirmed` only counts bytes
+the server has confirmed. The callback runs on the calling thread between
+exchanges, so keep it quick.
+
+```rust
+let upload = upload_file_with_progress(
+    &mut connect,
+    "big.bin",
+    FileTransferOptions::default(),
+    |confirmed, total| eprintln!("upload {confirmed}/{total}"),
+)?;
+
+let file_id = publish_file(&mut connect, &upload, "big.bin", Duration::from_secs(30))?;
+
+let mut output = File::create("copy.bin")?;
+let info = download_file_with_progress(
+    &mut connect,
+    file_id,
+    &mut output,
+    10_000_000_000,
+    Duration::from_secs(10),
+    |done, total| eprintln!("download {done}/{total}"),
+)?;
+```
+
+### Transfer options
+
+`FileTransferOptions` has these fields:
+
+| Field | Default |
+|---|---|
+| `max_file_size` | 10 GB (client side; the server policy is separate) |
+| `operation_budget` | 10 s per exchange, not a deadline for the whole transfer |
+| `verification_timeout` | 5 minutes, waiting for server verification |
+| `verification_poll_interval` | 200 ms |
+| `rotation` | `FileUploadRotation::default()` |
+
+Failed exchanges are not retried. For resumable uploads, use
+`FileUploadSource` and `FileUploadConnection` directly.
