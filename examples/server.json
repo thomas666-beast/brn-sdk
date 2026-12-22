@@ -1,0 +1,9 @@
+{
+  "address": "127.0.0.1:9000",
+  "certificates": ["../../brn/certs/server.cert.der"],
+  "private_key": "../../brn/certs/server.key.der",
+  "authentication": {
+    "token_env": "BRN_TOKEN",
+    "identity": "example-client"
+  }
+}
