@@ -1,4 +1,5 @@
 use brn::net::{Listener, SocketAddr};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io;
@@ -30,6 +31,45 @@ pub(crate) struct Runtime {
     address: SocketAddr,
     authenticator: Box<dyn Authenticator>,
     on_error: Option<Arc<ErrorHandler>>,
+    max_connections: usize,
+    per_identity: usize,
+    /// Open request/response connections per authenticated identity.
+    active: Mutex<HashMap<String, usize>>,
+}
+
+/// One connection's share of its identity's allowance.
+struct IdentitySlot<'a> {
+    active: &'a Mutex<HashMap<String, usize>>,
+    identity: String,
+}
+
+impl<'a> IdentitySlot<'a> {
+    fn claim(
+        active: &'a Mutex<HashMap<String, usize>>,
+        identity: &str,
+        limit: usize,
+    ) -> Option<Self> {
+        let mut counts = active.lock().ok()?;
+        let count = counts.entry(identity.to_owned()).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(Self { active, identity: identity.to_owned() })
+    }
+}
+
+impl Drop for IdentitySlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.active.lock() {
+            if let Some(count) = counts.get_mut(&self.identity) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&self.identity);
+                }
+            }
+        }
+    }
 }
 
 /// Reports a connection error to the application, or to the `log`
@@ -132,6 +172,9 @@ impl Server {
             address: settings.address,
             authenticator: Box::new(TokenAuthenticator { token, identity }),
             on_error: None,
+            max_connections: MAX_CONNECTIONS,
+            per_identity: MAX_CONNECTIONS,
+            active: Mutex::new(HashMap::new()),
         });
 
         Ok(server)
@@ -168,6 +211,19 @@ impl Server {
         Ok(self)
     }
 
+    /// Sets how many request/response connections may be open in total and
+    /// for any one identity, so that a single client cannot take them all.
+    pub fn with_limits(mut self, total: usize, per_identity: usize) -> io::Result<Self> {
+        if total == 0 || per_identity == 0 {
+            return Err(invalid_input("connection limits must be greater than zero"));
+        }
+        let runtime = self.runtime_mut()?;
+        runtime.max_connections = total;
+        runtime.per_identity = per_identity;
+
+        Ok(self)
+    }
+
     /// Installs application-chosen reporting for connection errors.
     ///
     /// Fatal listener errors are returned by `run`.
@@ -200,14 +256,14 @@ impl Server {
     pub fn run(mut self) -> io::Result<()> {
         let files: Option<SharedFileServer> = self.file_server.take();
 
-        let address = self
+        let (address, max_connections) = self
             .runtime
             .as_ref()
-            .ok_or_else(|| invalid_input("run requires a server created with Server::from_config"))?
-            .address;
+            .map(|runtime| (runtime.address, runtime.max_connections))
+            .ok_or_else(|| invalid_input("run requires a server created with Server::from_config"))?;
 
         let listener = Listener::bind(address)?;
-        let limiter = brn::ConnectionLimiter::new(MAX_CONNECTIONS)?;
+        let limiter = brn::ConnectionLimiter::new(max_connections)?;
         let server = Arc::new(self);
 
         loop {
@@ -216,7 +272,13 @@ impl Server {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // Running out of file descriptors must not stop the
+                    // server. Report, wait for connections to close, go on.
+                    server.report(&error);
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
             };
 
             let Some(permit) = limiter.try_acquire() else {
@@ -270,6 +332,14 @@ impl Server {
 
         match self.accept_authenticated(connection, runtime.authenticator.as_ref()) {
             Ok(authenticated) => {
+                let Some(_slot) = IdentitySlot::claim(
+                    &runtime.active,
+                    authenticated.identity().as_str(),
+                    runtime.per_identity,
+                ) else {
+                    return;
+                };
+
                 if let Err(error) = self.dispatch_authenticated(authenticated, files) {
                     if is_normal_disconnect(&error) {
                         log::debug!(

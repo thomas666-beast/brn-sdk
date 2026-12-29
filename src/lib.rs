@@ -17,6 +17,8 @@
 mod file_server;
 pub mod files;
 mod live;
+#[cfg(feature = "quic")]
+pub mod quic;
 mod runtime;
 mod typed;
 
