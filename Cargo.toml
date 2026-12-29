@@ -2,6 +2,9 @@
 name = "brn-sdk"
 version = "0.2.0"
 edition = "2024"
+description = "Typed methods between authenticated clients and servers, over brn (TCP or QUIC)"
+license = "MIT"
+readme = "README.md"
 
 [features]
 default = []
